@@ -31,7 +31,11 @@ impl Buffer {
     pub fn new(target_size: usize) -> Self {
         let target_size = target_size.next_power_of_two();
         let layout = Layout::array::<u8>(target_size).unwrap();
-        let ptr = unsafe { alloc(layout) };
+        // zeroed so the spare region can always be exposed as `&mut [u8]`
+        let ptr = unsafe { alloc_zeroed(layout) };
+        if ptr.is_null() {
+            handle_alloc_error(layout);
+        }
         let cap = target_size;
         let read_offset = 0;
         let write_offset = 0;
@@ -85,9 +89,7 @@ impl Buffer {
 
             // new size will be the current capacity plus the amount needed
             let size = self.cap + amt;
-            let layout = Layout::array::<u8>(self.cap).unwrap();
-            self.ptr = unsafe { realloc(self.ptr, layout, size) };
-            self.cap = size;
+            self.resize(size);
         }
     }
 
@@ -100,9 +102,7 @@ impl Buffer {
         if self.cap > self.target_size {
             SESSION_BUFFER_BYTE.sub((self.cap - self.target_size) as _);
 
-            let layout = Layout::array::<u8>(self.cap).unwrap();
-            self.ptr = unsafe { realloc(self.ptr, layout, self.target_size) };
-            self.cap = self.target_size;
+            self.resize(self.target_size);
         }
     }
 
@@ -147,10 +147,29 @@ impl Buffer {
             (self.write_offset + 1).next_power_of_two()
         };
 
-        SESSION_BUFFER_BYTE.sub((self.cap - target) as _);
+        // `target` may exceed `cap` when the buffer is completely full
+        if target > self.cap {
+            SESSION_BUFFER_BYTE.add((target - self.cap) as _);
+        } else {
+            SESSION_BUFFER_BYTE.sub((self.cap - target) as _);
+        }
+        self.resize(target);
+    }
+
+    /// Reallocate to `new_cap` bytes. Any newly added tail is zeroed so that
+    /// every byte in `[0, cap)` is always initialized. Does not touch metrics.
+    fn resize(&mut self, new_cap: usize) {
         let layout = Layout::array::<u8>(self.cap).unwrap();
-        self.ptr = unsafe { realloc(self.ptr, layout, target) };
-        self.cap = target;
+        let old_cap = self.cap;
+        let ptr = unsafe { realloc(self.ptr, layout, new_cap) };
+        if ptr.is_null() {
+            handle_alloc_error(Layout::array::<u8>(new_cap).unwrap());
+        }
+        if new_cap > old_cap {
+            unsafe { std::ptr::write_bytes(ptr.add(old_cap), 0, new_cap - old_cap) };
+        }
+        self.ptr = ptr;
+        self.cap = new_cap;
     }
 
     /// Get the current write position as a pointer. `remaining_mut` should be
@@ -247,7 +266,46 @@ unsafe impl BufMut for Buffer {
 #[cfg(test)]
 mod tests {
     use crate::*;
-    use std::borrow::Borrow;
+    use std::borrow::{Borrow, BorrowMut};
+
+    fn read_spare(b: &mut Buffer) -> u8 {
+        let s: &mut [u8] = BorrowMut::<[u8]>::borrow_mut(b);
+        s.iter().fold(0u8, |a, &x| a | x)
+    }
+
+    #[test]
+    fn borrow_mut_initialized() {
+        // fresh
+        let mut b = Buffer::new(64);
+        assert_eq!(read_spare(&mut b), 0);
+
+        // grown via reserve
+        b.put_slice(&[1u8; 10]);
+        b.reserve(500);
+        assert!(b.capacity() >= 510);
+        assert_eq!(read_spare(&mut b), 0);
+
+        // cleared (shrinks)
+        b.clear();
+        assert_eq!(b.capacity(), 64);
+        let _ = read_spare(&mut b);
+
+        // compact growing a completely full buffer
+        let mut b = Buffer::new(8);
+        b.put_slice(&[7u8; 8]);
+        assert_eq!(b.remaining_mut(), 0);
+        b.put_slice(&[7u8; 8]); // grows to 16, full
+        assert_eq!(b.remaining_mut(), 0);
+        b.advance(1);
+        assert!(b.remaining_mut() > 0);
+        let _ = read_spare(&mut b);
+
+        // compacted after consuming from a large buffer
+        let mut b = Buffer::new(8);
+        b.put_slice(&[9u8; 100]);
+        b.advance(95);
+        let _ = read_spare(&mut b);
+    }
 
     #[test]
     // test buffer initialization with various capacities
