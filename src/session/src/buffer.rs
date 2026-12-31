@@ -29,7 +29,9 @@ impl Buffer {
     /// resizing. The buffer may grow beyond the `target_size`, but will shrink
     /// back down to the `target_size` when possible.
     pub fn new(target_size: usize) -> Self {
-        let target_size = target_size.next_power_of_two();
+        let target_size = target_size
+            .checked_next_power_of_two()
+            .expect("buffer target size overflows usize");
         let layout = Layout::array::<u8>(target_size).unwrap();
         // zeroed so the spare region can always be exposed as `&mut [u8]`
         let ptr = unsafe { alloc_zeroed(layout) };
@@ -67,29 +69,23 @@ impl Buffer {
         // grow the buffer if needed, uses a multiple of the target size
         if amt > self.remaining_mut() {
             // calculate the required buffer size
-            let size = self.write_offset + amt;
+            let size = self
+                .write_offset
+                .checked_add(amt)
+                .expect("buffer size overflows usize");
 
-            // determine what power of the target size would be required to
-            // hold the new size
-            let pow = (size).next_power_of_two();
-
-            // determine how much to grow the buffer by
-            let amt = if size > MB || pow > MB {
-                // if it would be above a MB, determine the next whole MB and
-                // subtract the current capacity to determine the amount to grow
-                // by
-                (size / MB + 1) * MB - self.cap
+            // if the size would be above a MB, round up to the next whole MB,
+            // otherwise round up to the next power of two
+            let new_cap = if size > MB {
+                (size / MB)
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(MB))
+                    .expect("buffer size overflows usize")
             } else {
-                // if it would be 1 MB or less, set it to the next power of two
-                // multiple of the target size, minus the current capacity
-                pow - self.cap
+                size.next_power_of_two()
             };
 
-            SESSION_BUFFER_BYTE.add(amt as _);
-
-            // new size will be the current capacity plus the amount needed
-            let size = self.cap + amt;
-            self.resize(size);
+            self.resize(new_cap);
         }
     }
 
@@ -100,8 +96,6 @@ impl Buffer {
 
         // if the buffer is oversized, shrink to the target size
         if self.cap > self.target_size {
-            SESSION_BUFFER_BYTE.sub((self.cap - self.target_size) as _);
-
             self.resize(self.target_size);
         }
     }
@@ -141,32 +135,39 @@ impl Buffer {
             self.read_offset = 0;
         }
 
+        // `target` may exceed `cap` when the buffer is completely full
         let target = if self.write_offset > MB {
             (1 + (self.write_offset / MB)) * MB
         } else {
             (self.write_offset + 1).next_power_of_two()
         };
 
-        // `target` may exceed `cap` when the buffer is completely full
-        if target > self.cap {
-            SESSION_BUFFER_BYTE.add((target - self.cap) as _);
-        } else {
-            SESSION_BUFFER_BYTE.sub((self.cap - target) as _);
-        }
         self.resize(target);
     }
 
     /// Reallocate to `new_cap` bytes. Any newly added tail is zeroed so that
-    /// every byte in `[0, cap)` is always initialized. Does not touch metrics.
+    /// every byte in `[0, cap)` is always initialized. Updates
+    /// `SESSION_BUFFER_BYTE` once the reallocation has succeeded.
+    ///
+    /// Panics, before calling `realloc`, if `new_cap` is zero or is not a valid
+    /// layout size (greater than `isize::MAX`).
     fn resize(&mut self, new_cap: usize) {
-        let layout = Layout::array::<u8>(self.cap).unwrap();
         let old_cap = self.cap;
-        let ptr = unsafe { realloc(self.ptr, layout, new_cap) };
+        if new_cap == old_cap {
+            return;
+        }
+        assert!(new_cap > 0, "buffer capacity must be non-zero");
+        let new_layout = Layout::array::<u8>(new_cap).expect("buffer capacity too large");
+        let old_layout = Layout::array::<u8>(old_cap).unwrap();
+        let ptr = unsafe { realloc(self.ptr, old_layout, new_cap) };
         if ptr.is_null() {
-            handle_alloc_error(Layout::array::<u8>(new_cap).unwrap());
+            handle_alloc_error(new_layout);
         }
         if new_cap > old_cap {
             unsafe { std::ptr::write_bytes(ptr.add(old_cap), 0, new_cap - old_cap) };
+            SESSION_BUFFER_BYTE.add((new_cap - old_cap) as _);
+        } else {
+            SESSION_BUFFER_BYTE.sub((old_cap - new_cap) as _);
         }
         self.ptr = ptr;
         self.cap = new_cap;
@@ -288,7 +289,8 @@ mod tests {
         // cleared (shrinks)
         b.clear();
         assert_eq!(b.capacity(), 64);
-        let _ = read_spare(&mut b);
+        // stale (initialized) bytes from the earlier put_slice remain
+        assert_eq!(read_spare(&mut b), 1);
 
         // compact growing a completely full buffer
         let mut b = Buffer::new(8);
@@ -297,14 +299,43 @@ mod tests {
         b.put_slice(&[7u8; 8]); // grows to 16, full
         assert_eq!(b.remaining_mut(), 0);
         b.advance(1);
-        assert!(b.remaining_mut() > 0);
-        let _ = read_spare(&mut b);
+        assert_eq!(b.capacity(), 32);
+        assert_eq!(read_spare(&mut b), 0);
 
-        // compacted after consuming from a large buffer
+        // compact shifting data and shrinking
         let mut b = Buffer::new(8);
         b.put_slice(&[9u8; 100]);
-        b.advance(95);
-        let _ = read_spare(&mut b);
+        b.advance(91);
+        assert_eq!(read_spare(&mut b), 9);
+
+        // compact shrinking without a shift; spare tail never written
+        let mut b = Buffer::new(8);
+        b.reserve(100);
+        b.put_slice(&[9u8; 10]);
+        b.advance(1);
+        assert_eq!(b.capacity(), 16);
+        assert_eq!(read_spare(&mut b), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "too large")]
+    fn reserve_invalid_layout_panics_before_realloc() {
+        let mut b = Buffer::new(8);
+        b.reserve(isize::MAX as usize);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows")]
+    fn reserve_overflow_panics() {
+        let mut b = Buffer::new(8);
+        b.put_slice(&[1u8; 4]);
+        b.reserve(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "overflows")]
+    fn new_overflow_panics() {
+        let _ = Buffer::new(usize::MAX);
     }
 
     #[test]
